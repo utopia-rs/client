@@ -837,9 +837,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "utopia-async"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99d8ff8e9e1b402bfc41a28c07cd945bfd7ee5ecb2adc27f66ab7e52e65c331d"
+checksum = "4e8a219bd8573b2e41157dee4229a16e6e3e36d211fe3afae6d6a769a0f29cdd"
 dependencies = [
  "futures-util",
  "http",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "utopia-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "bytes",
