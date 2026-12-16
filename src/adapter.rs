@@ -1,221 +1,153 @@
-//! The transport interface every adapter and decorator implements, and the
-//! configuration they share.
+//! The pluggable transport [`Adapter`] contract and shared transport settings.
 
+use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
+use http::response::Parts as ResponseParts;
+use http::{Request, Response};
+
 use crate::destinations::{Anywhere, Destinations};
-use crate::{Error, Request, Response, redirect};
+use crate::redirect;
+use crate::tls::{ClientCertificate, Tls, TlsSettings};
+use crate::{Error, SendError};
 
-/// The lowest TLS protocol version a connection may negotiate.
-///
-/// The Rust transport speaks TLS 1.2 and 1.3 only, so [`Tls::V1_0`] and
-/// [`Tls::V1_1`] allow what [`Tls::V1_2`] allows: older versions are never
-/// negotiated.
-///
-/// PHP: `Utopia\Client\Tls`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Tls {
-    /// TLS 1.0 or later.
-    V1_0,
-    /// TLS 1.1 or later.
-    V1_1,
-    /// TLS 1.2 or later.
-    V1_2,
-    /// TLS 1.3 only.
-    V1_3,
-}
+/// Default TCP + DNS connect timeout (5 seconds).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A client certificate for mutual TLS.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Certificate {
-    /// The PEM certificate (chain) file.
-    pub cert: PathBuf,
-    /// The PEM private key file.
-    pub key: PathBuf,
-    /// The key's passphrase.
-    ///
-    /// The Rust transport reads unencrypted keys only: an encrypted key
-    /// fails the handshake with [`Error::Tls`].
-    pub passphrase: Option<String>,
-}
+/// Default total request timeout (30 seconds).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How a transport connects and what it does with responses. Every field
-/// has the PHP default; change them through [`Client`](crate::Client)'s
-/// `with_*` methods, which validate them.
-///
-/// PHP: the settings the `with*()` methods of `Utopia\Client\Adapter` set.
+/// Default idle lifetime of pooled keep-alive connections (90 seconds).
+pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// A boxed, `Send` future returned by [`Adapter`] methods.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Type-erased error accepted from streaming callbacks.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Streaming response body callback invoked for each non-empty chunk as it arrives.
+pub type ChunkSink<'a> = &'a mut (dyn FnMut(Bytes) -> Result<(), BoxError> + Send);
+
+/// Callback invoked with the final response's [`http::response::Parts`] before
+/// body chunks stream.
+pub type ResponseHook<'a> = &'a mut (dyn FnMut(&ResponseParts) -> Result<(), BoxError> + Send);
+
+/// Transport-level configuration shared by [`Adapter`] implementations.
 #[derive(Debug, Clone)]
-pub struct Options {
-    pub(crate) timeout: Option<Duration>,
-    pub(crate) connect_timeout: Option<Duration>,
-    pub(crate) verify: bool,
-    pub(crate) ca: Option<PathBuf>,
-    pub(crate) certificate: Option<Certificate>,
-    pub(crate) min_tls: Option<Tls>,
-    pub(crate) reuse: bool,
-    pub(crate) follow: bool,
-    pub(crate) max_hops: u32,
-    pub(crate) destinations: Arc<dyn Destinations>,
-    pub(crate) user_agent: Option<String>,
-    pub(crate) path_as_is: bool,
-    pub(crate) negotiate_encoding: bool,
+pub struct TransportConfig {
+    /// Where the transport may connect (enforced on every connection and redirect hop).
+    pub destinations: Arc<dyn Destinations>,
+    /// Total request timeout (connect + send + redirects + reading the body).
+    pub timeout: Duration,
+    /// Connect timeout covering DNS resolution and TCP dial.
+    pub connect_timeout: Duration,
+    /// TLS verification, root certificates, mTLS identity and minimum protocol version.
+    pub(crate) tls: TlsSettings,
+    /// Whether idle keep-alive connections are pooled for reuse across requests.
+    pub reuse_connections: bool,
+    /// How long an idle pooled connection is kept before closing.
+    pub pool_idle_timeout: Duration,
+    /// Whether `3xx` responses with a `Location` header are followed automatically.
+    pub follow_redirects: bool,
+    /// Maximum number of redirects followed when `follow_redirects` is enabled.
+    pub max_redirects: usize,
 }
 
-impl Default for Options {
-    fn default() -> Options {
-        Options {
-            timeout: Some(Duration::from_secs(30)),
-            connect_timeout: Some(Duration::from_secs(5)),
-            verify: true,
-            ca: None,
-            certificate: None,
-            min_tls: None,
-            reuse: false,
-            follow: false,
-            max_hops: redirect::MAX_HOPS,
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
             destinations: Arc::new(Anywhere),
-            user_agent: None,
-            path_as_is: false,
-            negotiate_encoding: true,
+            timeout: DEFAULT_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            tls: TlsSettings::default(),
+            reuse_connections: true,
+            pool_idle_timeout: DEFAULT_POOL_IDLE_TIMEOUT,
+            follow_redirects: false,
+            max_redirects: redirect::MAX_HOPS,
         }
     }
 }
 
-impl Options {
-    /// The whole-request timeout (`None`: no limit). Default 30 seconds.
-    pub fn timeout(&self) -> Option<Duration> {
-        self.timeout
+impl TransportConfig {
+    pub(crate) fn set_ssl_verification(&mut self, enabled: bool) {
+        self.tls.verify = enabled;
     }
 
-    /// The connect timeout (`None`: no limit). Default 5 seconds.
-    pub fn connect_timeout(&self) -> Option<Duration> {
-        self.connect_timeout
+    pub(crate) fn set_custom_ca(&mut self, path: PathBuf) {
+        self.tls.custom_ca_path = Some(path);
+        self.tls.custom_ca_pem = None;
     }
 
-    /// Whether TLS certificates and host names are verified. Default `true`.
-    pub fn verifies(&self) -> bool {
-        self.verify
+    pub(crate) fn set_custom_ca_pem(&mut self, pem: Vec<u8>) {
+        self.tls.custom_ca_pem = Some(pem);
+        self.tls.custom_ca_path = None;
     }
 
-    /// The CA bundle trusted instead of the built-in roots.
-    pub fn ca(&self) -> Option<&PathBuf> {
-        self.ca.as_ref()
+    pub(crate) fn set_certificate(&mut self, cert: PathBuf, key: PathBuf) {
+        self.tls.client_cert = Some(ClientCertificate::Files { cert, key });
     }
 
-    /// The client certificate.
-    pub fn certificate(&self) -> Option<&Certificate> {
-        self.certificate.as_ref()
+    pub(crate) fn set_certificate_pem(&mut self, cert: Vec<u8>, key: Vec<u8>) {
+        self.tls.client_cert = Some(ClientCertificate::Pem { cert, key });
     }
 
-    /// The lowest TLS version allowed.
-    pub fn min_tls(&self) -> Option<Tls> {
-        self.min_tls
-    }
-
-    /// Whether connections are kept and reused. Default `false`.
-    pub fn reuses_connections(&self) -> bool {
-        self.reuse
-    }
-
-    /// Whether redirects are followed. Default `false`.
-    pub fn follows_redirects(&self) -> bool {
-        self.follow
-    }
-
-    /// The most redirects followed. Default [`redirect::MAX_HOPS`].
-    pub fn max_hops(&self) -> u32 {
-        self.max_hops
-    }
-
-    /// Where requests may connect. Default [`Anywhere`].
-    pub fn destinations(&self) -> &Arc<dyn Destinations> {
-        &self.destinations
-    }
-
-    /// The `User-Agent` sent after `Host`. Default none.
-    pub fn user_agent(&self) -> Option<&str> {
-        self.user_agent.as_deref()
-    }
-
-    /// Whether request paths are sent as given, dot segments included.
-    /// Default `false`.
-    pub fn path_as_is(&self) -> bool {
-        self.path_as_is
-    }
-
-    /// Whether `Accept-Encoding` is advertised and the response decoded.
-    /// Default `true`.
-    pub fn negotiates_encoding(&self) -> bool {
-        self.negotiate_encoding
-    }
-
-    /// Seconds as a duration, rounded to milliseconds; 0 is no limit.
-    ///
-    /// PHP: `milliseconds($seconds)` (cURL's 0 is no limit) and its
-    /// `ValueError`.
-    pub(crate) fn duration(seconds: f64) -> Result<Option<Duration>, Error> {
-        if seconds < 0.0 || !seconds.is_finite() {
-            return Err(Error::Value("Timeout must be a finite number greater than or equal to zero.".into()));
-        }
-        let ms = php_std::format::round(
-            php_std::value::Number::Float(seconds * 1000.0),
-            0,
-            php_std::format::RoundingMode::default(),
-        );
-        Ok(if ms == 0.0 { None } else { Some(Duration::from_millis(ms as u64)) })
+    pub(crate) fn set_min_tls_version(&mut self, version: Tls) {
+        self.tls.min_version = version;
     }
 }
 
-/// Where a streamed response body goes, chunk by chunk.
+/// An HTTP transport capable of buffered and streaming exchanges.
 ///
-/// Any `FnMut(&[u8]) + Send` closure is a sink.
+/// Decorators such as [`crate::Retry`] implement this trait too, so they
+/// compose transparently under [`crate::Client`].
 ///
-/// PHP: the `callable(string): void $sink` of `stream()`.
-pub trait Sink: Send {
-    /// Takes the next chunk of the body.
-    fn write(&mut self, chunk: &[u8]);
-}
+/// PHP: `Utopia\Client\Adapter` and `Utopia\Client\Psr18\ResponseStreamingClientInterface`.
+pub trait Adapter: Send + Sync + fmt::Debug {
+    /// Sends `request` and returns the complete buffered response.
+    ///
+    /// When `timeout` is `Some`, it overrides the transport's default total
+    /// timeout for this request only.
+    fn send(&self, request: Request<Bytes>, timeout: Option<Duration>)
+    -> BoxFuture<'_, Result<Response<Bytes>, Error>>;
 
-impl<F: FnMut(&[u8]) + Send> Sink for F {
-    fn write(&mut self, chunk: &[u8]) {
-        self(chunk)
+    /// Like [Adapter::send], but mark a failure as [SendError::NotSent] only
+    /// when the adapter knows no request bytes were sent on any attempt.
+    /// Adapters without that guarantee conservatively report an unknown outcome.
+    /// Decorators that retry must override this method to dispatch only once.
+    fn send_tracked(
+        &self,
+        request: Request<Bytes>,
+        timeout: Option<Duration>,
+    ) -> BoxFuture<'_, Result<Response<Bytes>, SendError>> {
+        Box::pin(async move { self.send(request, timeout).await.map_err(SendError::Unconfirmed) })
     }
-}
 
-/// A transport: sends requests, buffering or streaming the response, under
-/// [`Options`] changed by returning a reconfigured copy.
-///
-/// Decorators implement it too, wrapping another adapter, so they compose:
-/// [`Retry`](crate::Retry) is one. Implement it to add a transport or a
-/// decorator of your own.
-///
-/// PHP: `Utopia\Client\Adapter` (PSR-18 `ClientInterface` plus
-/// `Psr18\StreamingClientInterface`), and `Utopia\Client\Decorator`, the
-/// base class whose forwarding [`Adapter::options`] and
-/// [`Adapter::with_options`] give a decorator.
-pub trait Adapter: Send + Sync + Sized {
-    /// Sends a request and returns the response with its body.
+    /// Sends `request`, optionally invoking `on_response` once the final
+    /// response headers arrive, and forwarding each body chunk to `sink`.
     ///
-    /// A 4xx or 5xx response is returned, not an error.
-    ///
-    /// PHP: `sendRequest($request)`.
-    fn send(&self, request: Request) -> impl Future<Output = Result<Response, Error>> + Send;
+    /// The returned response carries the final status, version and headers with
+    /// an empty body.
+    fn stream<'a, 'b>(
+        &'a self,
+        request: Request<Bytes>,
+        timeout: Option<Duration>,
+        on_response: Option<ResponseHook<'b>>,
+        sink: ChunkSink<'b>,
+    ) -> BoxFuture<'b, Result<Response<Bytes>, Error>>
+    where
+        'a: 'b;
 
-    /// Sends a request, passing each body chunk to `sink` as it arrives; the
-    /// returned response carries the status and headers, and an empty body.
-    ///
-    /// PHP: `stream($request, $sink)`.
-    fn stream<S: Sink>(&self, request: Request, sink: &mut S) -> impl Future<Output = Result<Response, Error>> + Send;
+    /// Returns a copy of this adapter's current transport configuration.
+    fn config(&self) -> TransportConfig {
+        TransportConfig::default()
+    }
 
-    /// The configuration in effect.
-    fn options(&self) -> &Options;
-
-    /// A copy configured with these options. A copy keeps no connection of
-    /// the original.
-    ///
-    /// PHP: what each `with*()` does to a clone.
-    fn with_options(&self, options: Options) -> Self;
+    /// Returns a new adapter instance with `config` applied.
+    fn with_config(&self, config: TransportConfig) -> Arc<dyn Adapter>;
 }

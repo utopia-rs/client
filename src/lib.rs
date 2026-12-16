@@ -1,107 +1,88 @@
-//! An HTTP/1.1 client: immutable configuration, destination checks on every
-//! connection, redirects, retries with backoff, streaming and pooling.
+//! An async HTTP/1.1 + TLS client over `hyper`, `hyper-rustls` and
+//! `utopia-async`.
 //!
-//! A [`Client`] sends [`Request`]s through an [`Adapter`]: the [`Http`]
-//! transport, or a decorator around it such as [`Retry`]. Responses come
-//! back whole ([`Client::send`]) or streamed chunk by chunk to a [`Sink`]
-//! ([`Client::stream`]); a 4xx or 5xx response is a response, not an error.
-//! Redirects are followed only when asked ([`Client::with_follow_redirects`]),
-//! and [`Destinations`] decide which addresses a request may reach, checked
-//! on the address each connection actually reached.
+//! [`Client`] wraps any pluggable [`Adapter`] (by default [`HyperAdapter`])
+//! and adds default headers, base URI resolution, authentication helpers,
+//! streaming response hooks and optional W3C `traceparent` propagation.
+//! [`Destinations`] (such as [`PublicInternet`]) are enforced right before
+//! every TCP socket dials an IP address — including every redirect hop — so
+//! IP literals, DNS rebinding and redirects cannot reach private or reserved
+//! networks.
 //!
-//! ```no_run
-//! use utopia_client::{Client, Http, PublicInternet, Request};
+//! TLS always uses `rustls` with an explicit `ring` provider (no process-wide
+//! default provider installation) and trusts Mozilla's `webpki-roots` unless
+//! overridden via [`Client::with_custom_ca`] or [`Client::with_custom_ca_pem`].
 //!
-//! # async fn run() -> Result<(), utopia_client::Error> {
-//! let client = Client::new(Http::new())
-//!     .with_destinations(PublicInternet::default())
-//!     .with_follow_redirects(true, 5)?;
-//! let response = client.send(Request::new("GET", "https://example.com/feed.xml")?).await?;
-//! println!("{} {} bytes", response.status(), response.bytes().len());
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! ```php
-//! use Utopia\Client\Adapter\Curl\Client as Curl;
-//! use Utopia\Client\Client;
-//! use Utopia\Client\Destinations\PublicInternet;
-//! use Utopia\Psr7\Request;
-//! use Utopia\Psr7\Uri;
-//!
-//! $client = (new Client(new Curl(), new PublicInternet()))->withFollowRedirects(true, 5);
-//! $request = new Request('GET', Uri::parse('https://example.com/feed.xml'));
-//! // $client->sendRequest($request) returns the response
-//! ```
-//!
-//! PHP: `utopia-php/client`, a PSR-18 client on cURL or Swoole. Its PSR-7
-//! messages come from `utopia-php/psr7`, which is not converted by design:
-//! here [`Request`], [`Response`], [`Headers`] and [`Uri`] are the crate's
-//! own, and [`multipart`] encodes `multipart/form-data` bodies byte for byte
-//! as `utopia-php/psr7` does.
+//! PHP: ports `utopia-php/client`.
 //!
 //! | PHP | Rust |
 //! |---|---|
-//! | `Client` | [`Client`] |
-//! | `Adapter`, `Psr18\StreamingClientInterface`, `Decorator` | [`Adapter`], [`Sink`] |
-//! | `Adapter\Curl\Client`, `Adapter\SwooleCoroutine\Client` | [`Http`] |
-//! | `Decorator\Retry` | [`Retry`] |
-//! | `Decorator\Retry\Strategy` | [`Strategy`], [`Outcome`] |
-//! | `Decorator\Retry\Backoff` | [`Backoff`] |
-//! | `Destinations` | [`Destinations`] |
-//! | `Destinations\Anywhere` | [`Anywhere`] |
-//! | `Destinations\PublicInternet` | [`PublicInternet`] |
-//! | `Destinations\IPRange` | [`IpRange`] |
-//! | `Pool` | [`Pool`] |
+//! | `Utopia\Client\Client` | [`Client`] |
+//! | `Utopia\Client\Adapter` | [`Adapter`] |
+//! | `Adapter\Curl\Client`, `Adapter\SwooleCoroutine\Client` | [`HyperAdapter`] (on `utopia-async`) |
+//! | `Client::sendRequest()`, `Client::stream()` | [`Client::send`], [`Client::stream`], [`Client::stream_with`], plus [`RequestBuilder`] (`get`, `post`, ...) |
+//! | `withBaseUri()`, `withHeaders()`, `withBasicAuth()`, `withBearerAuth()` | [`Client::with_base_uri`], [`Client::with_header`], [`Client::with_headers`], [`Client::with_basic_auth`], [`Client::with_bearer_auth`] |
+//! | `withTimeout()`, `withConnectTimeout()` | [`Client::with_timeout`], [`Client::with_connect_timeout`] |
+//! | `withSslVerification()`, `withCustomCA()`, `withCertificate()`, `withMinTlsVersion()` | [`Client::with_ssl_verification`], [`Client::with_custom_ca`], [`Client::with_certificate`], [`Client::with_min_tls_version`] |
+//! | `withConnectionReuse()` (off by default in PHP) | [`Client::with_connection_reuse`] (on by default in Rust, with [`Client::with_pool_idle_timeout`]) |
+//! | `withFollowRedirects()` (off by default) | [`Client::with_follow_redirects`], [`Client::with_max_redirects`] |
+//! | `withTracePropagation()` | [`Client::with_trace_propagation`] (feature `span`, on by default) |
+//! | `Destinations`, `Anywhere`, `PublicInternet`, `IPRange` | [`Destinations`], [`Anywhere`], [`PublicInternet`], [`IpRange`] |
+//! | `Decorator\Retry`, `Retry\Strategy`, `Retry\Backoff` | [`Retry`], [`Strategy`], [`Backoff`] |
 //! | `Redirect` | [`redirect`] |
-//! | `Response\Builder` | [`Response::build`] |
-//! | `Tls` | [`Tls`] |
-//! | `Exception\*` | [`Error`] |
-//! | `Utopia\Psr7\Uri` | [`Uri`] |
-//! | `Utopia\Psr7\Request\Multipart\Part`, `Body` | [`multipart::Part`], [`multipart::Form`] |
+//! | `Tls` | [`Tls`] (`V1_2`, `V1_3`) |
+//! | `Exception\*` | [`Error`] (`is_network`, `is_request`, `is_retryable`, `php_class`) |
+//!
+//! ```
+//! use std::sync::Arc;
+//! use std::time::Duration;
+//!
+//! use utopia_client::{Client, PublicInternet};
+//!
+//! let client = Client::new()
+//!     .with_destinations(Arc::new(PublicInternet::new()))
+//!     .with_timeout(Duration::from_secs(15))
+//!     .with_follow_redirects(true);
+//!
+//! let request = client
+//!     .post("https://example.com/webhooks")
+//!     .header("content-type", "application/json")
+//!     .body(r#"{"event":"created"}"#)
+//!     .build()?;
+//! assert_eq!(request.uri(), "https://example.com/webhooks");
+//! # Ok::<(), utopia_client::Error>(())
+//! ```
+
 #![warn(missing_docs)]
+#![forbid(unsafe_code)]
 
-mod adapter;
-mod client;
-mod destinations;
-mod error;
-mod http;
-mod message;
-pub mod multipart;
-mod pool;
+pub mod adapter;
+pub mod destinations;
 pub mod redirect;
-mod retry;
-mod uri;
+pub mod retry;
 
-pub use adapter::{Adapter, Certificate, Options, Sink, Tls};
+mod client;
+mod error;
+mod hyper;
+mod request;
+mod tls;
+
+pub use adapter::{
+    Adapter, BoxError, BoxFuture, ChunkSink, DEFAULT_CONNECT_TIMEOUT, DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_TIMEOUT,
+    ResponseHook, TransportConfig,
+};
+pub use bytes::Bytes;
 pub use client::Client;
 pub use destinations::{Anywhere, Destinations, IpRange, PublicInternet};
-pub use error::Error;
-pub use http::Http;
-pub use message::{Body, Headers, Request, Response};
-pub use pool::Pool;
-pub use retry::{Backoff, Outcome, Retry, Sleep, Strategy, Timer};
-pub use uri::Uri;
+pub use error::{Error, SendError};
+pub use http::response::Parts as ResponseParts;
+pub use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
+pub use hyper::HyperAdapter;
+pub use request::RequestBuilder;
+pub use retry::{Backoff, Retry, Strategy};
+pub use tls::Tls;
 
 /// The getting started guide (`guide.md`), compiled and run with the doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../guide.md")]
 pub struct GettingStarted;
-
-impl<A: Adapter> Adapter for Client<A> {
-    async fn send(&self, request: Request) -> Result<Response, Error> {
-        Client::send(self, request).await
-    }
-
-    async fn stream<S: Sink>(&self, request: Request, sink: &mut S) -> Result<Response, Error> {
-        Client::stream(self, request, sink).await
-    }
-
-    fn options(&self) -> &Options {
-        self.adapter().options()
-    }
-
-    fn with_options(&self, options: Options) -> Client<A> {
-        self.with_adapter(self.adapter().with_options(options))
-    }
-}

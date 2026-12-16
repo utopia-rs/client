@@ -1,80 +1,52 @@
-//! Retrying transient failures: the [`Retry`] decorator and its
-//! [`Strategy`].
+//! Retry decorator and exponential backoff strategy.
+//!
+//! PHP: `Utopia\Client\Decorator\Retry`, `Strategy` and `Backoff`.
 
-use std::future::Future;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::adapter::{Adapter, Options, Sink};
-use crate::{Error, Request, Response};
+use bytes::Bytes;
+use http::header::RETRY_AFTER;
+use http::{Method, Request, Response, StatusCode};
 
-/// What happened on one attempt: the response, or the error.
-#[derive(Debug, Clone, Copy)]
-pub enum Outcome<'a> {
-    /// The adapter returned a response (4xx and 5xx included).
-    Response(&'a Response),
-    /// The adapter failed.
-    Error(&'a Error),
-}
+use crate::adapter::{Adapter, BoxFuture, ChunkSink, ResponseHook, TransportConfig};
+use crate::{Error, SendError};
 
-/// Decides whether to retry after an attempt. Implement it for a policy of
-/// your own.
+/// Decides whether to retry an attempt and how long to wait before the next one.
+///
+/// Return `Some(delay)` to sleep and retry, or `None` to stop and surface the
+/// outcome to the caller.
 ///
 /// PHP: `Utopia\Client\Decorator\Retry\Strategy`.
-pub trait Strategy: Send + Sync {
-    /// The seconds to wait before the next attempt, or `None` to stop and
-    /// return the outcome. `attempt` counts from 1.
-    ///
-    /// PHP: `delay($request, $attempt, $response, $error)`, where exactly one
-    /// of `$response` and `$error` is set.
-    fn delay(&self, request: &Request, attempt: u32, outcome: Outcome<'_>) -> Option<f64>;
+pub trait Strategy: Send + Sync + fmt::Debug {
+    /// Decides the delay before retrying `request` after `attempt` (starting at 1).
+    fn delay(
+        &self,
+        request: &Request<Bytes>,
+        attempt: usize,
+        outcome: Result<&Response<Bytes>, &Error>,
+    ) -> Option<Duration>;
 }
 
-/// The default, best-practice strategy: retry only idempotent methods
-/// (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`), only on network
-/// failures ([`Error::is_network`]) and overloaded responses (429, 502, 503,
-/// 504), with exponential backoff and full jitter. A numeric `Retry-After`
-/// is honoured, capped to the maximum delay.
+/// Default best-practice retry strategy: retries only idempotent methods
+/// (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`), only on retryable
+/// network errors ([`Error::is_retryable`]) and overloaded responses
+/// (`429`, `502`, `503`, `504`), with exponential backoff and full jitter.
+/// A numeric `Retry-After` header is honoured when present.
 ///
 /// PHP: `Utopia\Client\Decorator\Retry\Backoff`.
-///
-/// ```
-/// use utopia_client::{Backoff, Error, Outcome, Request, Strategy};
-///
-/// // A randomizer that always returns 1.0 shows the ceiling of each delay.
-/// let backoff = Backoff::new(4, 0.1, 10.0, 2.0).with_randomizer(|| 1.0);
-/// let request = Request::new("GET", "https://example.com/")?;
-/// let error = Error::Connection("reset".into());
-/// assert_eq!(backoff.delay(&request, 1, Outcome::Error(&error)), Some(0.1));
-/// assert_eq!(backoff.delay(&request, 2, Outcome::Error(&error)), Some(0.2));
-/// assert_eq!(backoff.delay(&request, 4, Outcome::Error(&error)), None);
-/// # Ok::<(), utopia_client::Error>(())
-/// ```
-///
-/// ```php
-/// use Utopia\Client\Decorator\Retry\Backoff;
-/// use Utopia\Client\Exception\ConnectionException;
-/// use Utopia\Psr7\Request;
-/// use Utopia\Psr7\Uri;
-///
-/// $backoff = new Backoff(4, 0.1, 10.0, 2.0, fn (): float => 1.0);
-/// $request = new Request('GET', Uri::parse('https://example.com/'));
-/// $error = new ConnectionException($request, 'reset');
-/// var_dump($backoff->delay($request, 1, null, $error)); // float(0.1)
-/// var_dump($backoff->delay($request, 2, null, $error)); // float(0.2)
-/// var_dump($backoff->delay($request, 4, null, $error)); // NULL
-/// ```
 #[derive(Clone)]
 pub struct Backoff {
-    max_attempts: i64,
-    base_delay: f64,
-    max_delay: f64,
+    max_attempts: usize,
+    base_delay: Duration,
+    max_delay: Duration,
     multiplier: f64,
-    randomizer: Arc<dyn Fn() -> f64 + Send + Sync>,
+    randomizer: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
 }
 
-impl std::fmt::Debug for Backoff {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Backoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Backoff")
             .field("max_attempts", &self.max_attempts)
             .field("base_delay", &self.base_delay)
@@ -84,225 +56,396 @@ impl std::fmt::Debug for Backoff {
     }
 }
 
-const IDEMPOTENT: [&str; 6] = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"];
-const RETRYABLE: [u16; 4] = [429, 502, 503, 504];
-
 impl Default for Backoff {
-    /// 3 attempts, 0.1 s base delay, 10 s maximum, doubling.
-    fn default() -> Backoff {
-        Backoff { max_attempts: 3, base_delay: 0.1, max_delay: 10.0, multiplier: 2.0, randomizer: Arc::new(random) }
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl Backoff {
-    /// A strategy making at most `max_attempts` attempts, waiting up to
-    /// `base_delay * multiplier^(attempt - 1)` seconds (never more than
-    /// `max_delay`) between them.
-    ///
-    /// PHP: `new Backoff($maxAttempts, $baseDelay, $maxDelay, $multiplier)`.
-    pub fn new(max_attempts: i64, base_delay: f64, max_delay: f64, multiplier: f64) -> Backoff {
-        Backoff { max_attempts, base_delay, max_delay, multiplier, ..Backoff::default() }
+    /// Creates a backoff strategy: 3 attempts, 100 ms base delay, 10 s cap,
+    /// multiplier 2.0, full jitter.
+    pub fn new() -> Self {
+        Self {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(100),
+            max_delay: Duration::from_secs(10),
+            multiplier: 2.0,
+            randomizer: None,
+        }
     }
 
-    /// With the source of jitter: a value in `[0, 1)` each call. Defaults to
-    /// a uniform random number.
-    ///
-    /// PHP: the constructor's `$randomizer`.
-    pub fn with_randomizer(mut self, randomizer: impl Fn() -> f64 + Send + Sync + 'static) -> Backoff {
-        self.randomizer = Arc::new(randomizer);
+    /// Sets the maximum number of attempts (including the first).
+    pub fn with_max_attempts(mut self, max_attempts: usize) -> Self {
+        self.max_attempts = max_attempts;
         self
     }
 
-    fn retry_after(&self, response: &Response) -> Option<f64> {
-        let value = response.headers().line("Retry-After");
-        let number = php_std::value::numeric_str(&value)?;
-        let seconds = match number {
-            php_std::value::Number::Int(i) => i as f64,
-            php_std::value::Number::Float(f) => f,
+    /// Sets the initial delay before the first retry.
+    pub fn with_base_delay(mut self, base_delay: Duration) -> Self {
+        self.base_delay = base_delay;
+        self
+    }
+
+    /// Sets the upper bound on any retry delay (including `Retry-After`).
+    pub fn with_max_delay(mut self, max_delay: Duration) -> Self {
+        self.max_delay = max_delay;
+        self
+    }
+
+    /// Sets the exponential growth factor between attempts.
+    pub fn with_multiplier(mut self, multiplier: f64) -> Self {
+        self.multiplier = multiplier;
+        self
+    }
+
+    /// Injects a deterministic `[0.0, 1.0)` generator for tests.
+    pub fn with_randomizer<F>(mut self, randomizer: F) -> Self
+    where
+        F: Fn() -> f64 + Send + Sync + 'static,
+    {
+        self.randomizer = Some(Arc::new(randomizer));
+        self
+    }
+
+    fn jitter(&self) -> f64 {
+        let value = match &self.randomizer {
+            Some(f) => f(),
+            None => random_unit(),
         };
-        Some(php_std::format::min_pair(self.max_delay, php_std::format::max_pair(0.0, seconds)))
+        value.clamp(0.0, 1.0)
+    }
+
+    fn retry_after(&self, response: &Response<Bytes>) -> Option<Duration> {
+        let raw = response.headers().get(RETRY_AFTER)?.to_str().ok()?.trim();
+        let seconds: f64 = raw.parse().ok()?;
+        if !seconds.is_finite() {
+            return None;
+        }
+        let clamped = seconds.clamp(0.0, self.max_delay.as_secs_f64());
+        Some(Duration::from_secs_f64(clamped))
+    }
+
+    fn compute_backoff(&self, attempt: usize) -> Duration {
+        let exp = (attempt.saturating_sub(1)).min(30) as i32;
+        let raw = self.base_delay.as_secs_f64() * self.multiplier.powi(exp);
+        let ceiling = raw.min(self.max_delay.as_secs_f64()).max(0.0);
+        Duration::from_secs_f64(self.jitter() * ceiling)
     }
 }
 
 impl Strategy for Backoff {
-    fn delay(&self, request: &Request, attempt: u32, outcome: Outcome<'_>) -> Option<f64> {
-        if i64::from(attempt) >= self.max_attempts {
+    fn delay(
+        &self,
+        request: &Request<Bytes>,
+        attempt: usize,
+        outcome: Result<&Response<Bytes>, &Error>,
+    ) -> Option<Duration> {
+        if attempt >= self.max_attempts {
             return None;
         }
-        if !IDEMPOTENT.contains(&request.method()) {
+        if !is_idempotent(request.method()) {
             return None;
         }
-        let retryable = match outcome {
-            Outcome::Error(error) => error.is_network(),
-            Outcome::Response(response) => RETRYABLE.contains(&response.status()),
-        };
-        if !retryable {
-            return None;
+        match outcome {
+            Ok(response) => {
+                if !is_retryable_status(response.status()) {
+                    return None;
+                }
+                Some(self.retry_after(response).unwrap_or_else(|| self.compute_backoff(attempt)))
+            }
+            Err(error) => {
+                if !error.is_retryable() {
+                    return None;
+                }
+                Some(self.compute_backoff(attempt))
+            }
         }
-        if let Outcome::Response(response) = outcome
-            && let Some(seconds) = self.retry_after(response)
-        {
-            return Some(seconds);
-        }
-        let ceiling = php_std::format::min_pair(
-            self.max_delay,
-            self.base_delay * php_std::format::pow(self.multiplier, f64::from(attempt) - 1.0),
-        );
-        Some((self.randomizer)() * ceiling)
     }
 }
 
-/// A uniform random number in `[0, 1)`.
+fn is_idempotent(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE)
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn random_unit() -> f64 {
+    let bits = getrandom::u64().unwrap_or(0);
+    // 53 bits of mantissa mapped evenly into [0.0, 1.0).
+    ((bits >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Custom async sleep hook for deterministic retry tests.
+type Sleeper = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// An [`Adapter`] decorator that retries failed or overloaded requests
+/// according to a [`Strategy`].
 ///
-/// PHP: `mt_rand() / mt_getrandmax()`.
-fn random() -> f64 {
-    let mut bytes = [0u8; 8];
-    if getrandom::fill(&mut bytes).is_err() {
-        return 0.5;
-    }
-    (u64::from_le_bytes(bytes) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// Waits between attempts. The default sleeps on tokio's timer; give your
-/// own to record or skip waits.
-///
-/// PHP: the `Closure(float): void $sleep` of `Retry`.
-pub trait Sleep: Send + Sync {
-    /// Waits this many seconds.
-    fn sleep(&self, seconds: f64) -> impl Future<Output = ()> + Send;
-}
-
-/// Sleeps on tokio's timer.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Timer;
-
-impl Sleep for Timer {
-    async fn sleep(&self, seconds: f64) {
-        tokio::time::sleep(Duration::from_secs_f64(seconds.max(0.0))).await;
-    }
-}
-
-/// An adapter that retries another according to a [`Strategy`]. The
-/// strategy owns every decision (which outcomes to retry, how long to wait,
-/// when to stop); the decorator only loops and sleeps. A stream is retried
-/// only while no byte has reached its sink: replaying would duplicate them.
+/// Configuration changes (`with_config`) forward directly to the inner adapter
+/// while preserving the retry strategy. When streaming, once any byte has been
+/// delivered to the sink, the request is never replayed.
 ///
 /// PHP: `Utopia\Client\Decorator\Retry`.
-///
-/// ```no_run
-/// use utopia_client::{Backoff, Client, Http, Request, Retry};
-///
-/// # async fn run() -> Result<(), utopia_client::Error> {
-/// let client = Client::new(Retry::new(Http::new(), Backoff::default()));
-/// let response = client.send(Request::new("GET", "https://example.com/")?).await?;
-/// # Ok(())
-/// # }
-/// ```
-///
-/// ```php
-/// use Utopia\Client\Adapter\Curl\Client as Curl;
-/// use Utopia\Client\Client;
-/// use Utopia\Client\Decorator\Retry;
-/// use Utopia\Client\Decorator\Retry\Backoff;
-/// use Utopia\Psr7\Request;
-/// use Utopia\Psr7\Uri;
-///
-/// $client = new Client(new Retry(new Curl(), new Backoff()));
-/// $request = new Request('GET', Uri::parse('https://example.com/'));
-/// // $client->sendRequest($request) retries a 503 or a dropped connection
-/// ```
-#[derive(Debug, Clone)]
-pub struct Retry<A, S = Backoff, W = Timer> {
-    adapter: A,
-    strategy: S,
-    sleep: W,
+#[derive(Clone)]
+pub struct Retry {
+    inner: Arc<dyn Adapter>,
+    strategy: Arc<dyn Strategy>,
+    sleeper: Option<Sleeper>,
 }
 
-impl<A: Adapter, S: Strategy> Retry<A, S, Timer> {
-    /// Retries `adapter` with `strategy`, sleeping on tokio's timer.
-    ///
-    /// PHP: `new Retry($adapter, $strategy)`.
-    pub fn new(adapter: A, strategy: S) -> Retry<A, S, Timer> {
-        Retry { adapter, strategy, sleep: Timer }
+impl fmt::Debug for Retry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Retry").field("inner", &self.inner).field("strategy", &self.strategy).finish()
     }
 }
 
-impl<A: Adapter, S: Strategy, W: Sleep> Retry<A, S, W> {
-    /// With another way to wait between attempts.
-    ///
-    /// PHP: the constructor's `$sleep`.
-    pub fn with_sleep<V: Sleep>(self, sleep: V) -> Retry<A, S, V> {
-        Retry { adapter: self.adapter, strategy: self.strategy, sleep }
+impl Retry {
+    /// Wraps `inner` with `strategy`, sleeping with `utopia_async::sleep`.
+    pub fn new(inner: impl Adapter + 'static, strategy: impl Strategy + 'static) -> Self {
+        Self { inner: Arc::new(inner), strategy: Arc::new(strategy), sleeper: None }
     }
 
-    /// The decorated adapter.
-    pub fn inner(&self) -> &A {
-        &self.adapter
+    /// Wraps an already-boxed [`Adapter`] with a [`Strategy`].
+    pub fn wrap(inner: Arc<dyn Adapter>, strategy: Arc<dyn Strategy>) -> Self {
+        Self { inner, strategy, sleeper: None }
     }
-}
 
-impl<A: Adapter, S: Strategy + Clone, W: Sleep + Clone> Adapter for Retry<A, S, W> {
-    async fn send(&self, request: Request) -> Result<Response, Error> {
-        let mut attempt = 1;
-        loop {
-            let delay = match self.adapter.send(request.clone()).await {
-                Ok(response) => match self.strategy.delay(&request, attempt, Outcome::Response(&response)) {
-                    None => return Ok(response),
-                    Some(delay) => delay,
-                },
-                Err(error) if error.is_client() => match self.strategy.delay(&request, attempt, Outcome::Error(&error))
-                {
-                    None => return Err(error),
-                    Some(delay) => delay,
-                },
-                Err(error) => return Err(error),
-            };
-            self.sleep.sleep(delay).await;
-            attempt += 1;
+    /// Injects a custom async sleep implementation (for tests).
+    pub fn with_sleeper<F, Fut>(mut self, sleeper: F) -> Self
+    where
+        F: Fn(Duration) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.sleeper = Some(Arc::new(move |d| Box::pin(sleeper(d))));
+        self
+    }
+
+    async fn wait(&self, delay: Duration) {
+        match &self.sleeper {
+            Some(sleeper) => sleeper(delay).await,
+            None => utopia_async::sleep(delay).await,
         }
     }
+}
 
-    async fn stream<K: Sink>(&self, request: Request, sink: &mut K) -> Result<Response, Error> {
-        let mut attempt = 1;
-        loop {
-            let mut delivered = 0usize;
-            let mut counting = |chunk: &[u8]| {
-                delivered += chunk.len();
-                sink.write(chunk);
-            };
-            let result = self.adapter.stream(request.clone(), &mut counting).await;
-            let delay = match result {
-                Ok(response) => {
-                    if delivered > 0 {
-                        return Ok(response);
-                    }
-                    match self.strategy.delay(&request, attempt, Outcome::Response(&response)) {
-                        None => return Ok(response),
-                        Some(delay) => delay,
-                    }
+impl Adapter for Retry {
+    fn send(
+        &self,
+        request: Request<Bytes>,
+        timeout: Option<Duration>,
+    ) -> BoxFuture<'_, Result<Response<Bytes>, Error>> {
+        Box::pin(async move {
+            for attempt in 1.. {
+                let outcome = self.inner.send(request.clone(), timeout).await;
+                let delay = match &outcome {
+                    Ok(response) => self.strategy.delay(&request, attempt, Ok(response)),
+                    Err(error) => self.strategy.delay(&request, attempt, Err(error)),
+                };
+                match delay {
+                    Some(wait) => self.wait(wait).await,
+                    None => return outcome,
                 }
-                Err(error) if error.is_client() && delivered == 0 => {
-                    match self.strategy.delay(&request, attempt, Outcome::Error(&error)) {
-                        None => return Err(error),
-                        Some(delay) => delay,
-                    }
-                }
-                Err(error) => return Err(error),
-            };
-            self.sleep.sleep(delay).await;
-            attempt += 1;
-        }
+            }
+            unreachable!()
+        })
     }
 
-    fn options(&self) -> &Options {
-        self.adapter.options()
+    // A tracked operation must expose the first attempt, even if a custom
+    // strategy would otherwise replay a non-idempotent request.
+    fn send_tracked(
+        &self,
+        request: Request<Bytes>,
+        timeout: Option<Duration>,
+    ) -> BoxFuture<'_, Result<Response<Bytes>, SendError>> {
+        self.inner.send_tracked(request, timeout)
     }
 
-    fn with_options(&self, options: Options) -> Self {
-        Retry {
-            adapter: self.adapter.with_options(options),
+    fn stream<'a, 'b>(
+        &'a self,
+        request: Request<Bytes>,
+        timeout: Option<Duration>,
+        mut on_response: Option<ResponseHook<'b>>,
+        sink: ChunkSink<'b>,
+    ) -> BoxFuture<'b, Result<Response<Bytes>, Error>>
+    where
+        'a: 'b,
+    {
+        Box::pin(async move {
+            struct AttemptState<'s> {
+                on_response: Option<ResponseHook<'s>>,
+                pending_parts: Option<http::response::Parts>,
+                deferred_delay: Option<Duration>,
+                hook_called: bool,
+                delivered: usize,
+            }
+
+            for attempt in 1.. {
+                let has_hook = on_response.is_some();
+                let state = std::sync::Mutex::new(AttemptState {
+                    on_response: on_response.take(),
+                    pending_parts: None,
+                    deferred_delay: None,
+                    hook_called: false,
+                    delivered: 0,
+                });
+
+                let outcome = {
+                    let mut counting_sink = |chunk: Bytes| {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(parts) = guard.pending_parts.take() {
+                            guard.hook_called = true;
+                            if let Some(cb) = guard.on_response.as_mut() {
+                                cb(&parts)?;
+                            }
+                        }
+                        guard.delivered += chunk.len();
+                        drop(guard);
+                        sink(chunk)
+                    };
+                    let mut hook_closure = |parts: &http::response::Parts| {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let probe = Response::from_parts(clone_parts(parts), Bytes::new());
+                        if let Some(wait) = self.strategy.delay(&request, attempt, Ok(&probe)) {
+                            guard.deferred_delay = Some(wait);
+                            guard.pending_parts = Some(clone_parts(parts));
+                            return Ok(());
+                        }
+                        guard.hook_called = true;
+                        if let Some(cb) = guard.on_response.as_mut() {
+                            cb(parts)?;
+                        }
+                        Ok(())
+                    };
+                    let hook = if has_hook { Some(&mut hook_closure as ResponseHook<'_>) } else { None };
+                    self.inner.stream(request.clone(), timeout, hook, &mut counting_sink).await
+                };
+
+                let mut guard = state.into_inner().unwrap_or_else(|e| e.into_inner());
+                on_response = guard.on_response.take();
+
+                // Once bytes have reached the caller's sink or the response hook has run,
+                // replaying would duplicate caller-visible side effects.
+                if guard.delivered > 0 || guard.hook_called {
+                    return outcome;
+                }
+
+                let delay = match &outcome {
+                    Ok(response) => {
+                        guard.deferred_delay.or_else(|| self.strategy.delay(&request, attempt, Ok(response)))
+                    }
+                    Err(error) => self.strategy.delay(&request, attempt, Err(error)),
+                };
+                match delay {
+                    Some(wait) => self.wait(wait).await,
+                    None => {
+                        if outcome.is_ok()
+                            && let Some(parts) = guard.pending_parts.take()
+                            && let Some(cb) = on_response.as_mut()
+                        {
+                            cb(&parts).map_err(|e| Error::Stream(e.to_string()))?;
+                        }
+                        return outcome;
+                    }
+                }
+            }
+            unreachable!()
+        })
+    }
+
+    fn config(&self) -> TransportConfig {
+        self.inner.config()
+    }
+
+    fn with_config(&self, config: TransportConfig) -> Arc<dyn Adapter> {
+        Arc::new(Self {
+            inner: self.inner.with_config(config),
             strategy: self.strategy.clone(),
-            sleep: self.sleep.clone(),
-        }
+            sleeper: self.sleeper.clone(),
+        })
+    }
+}
+
+fn clone_parts(parts: &http::response::Parts) -> http::response::Parts {
+    let mut response = Response::builder().status(parts.status).version(parts.version).body(()).unwrap();
+    *response.headers_mut() = parts.headers.clone();
+    *response.extensions_mut() = parts.extensions.clone();
+    response.into_parts().0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(method: Method) -> Request<Bytes> {
+        Request::builder().method(method).uri("https://example.com/resource").body(Bytes::new()).unwrap()
+    }
+
+    #[test]
+    fn backoff_retries_idempotent_transient_failures_and_respects_retry_after() {
+        let backoff = Backoff::new()
+            .with_max_attempts(3)
+            .with_base_delay(Duration::from_millis(100))
+            .with_max_delay(Duration::from_secs(5))
+            .with_randomizer(|| 0.5);
+
+        let get = req(Method::GET);
+        let post = req(Method::POST);
+
+        // Idempotent network errors retry with jittered exponential delay.
+        assert_eq!(backoff.delay(&get, 1, Err(&Error::Timeout("slow".into()))), Some(Duration::from_millis(50)));
+        assert_eq!(backoff.delay(&get, 2, Err(&Error::Connection("reset".into()))), Some(Duration::from_millis(100)));
+        // Attempt limit stops retrying.
+        assert_eq!(backoff.delay(&get, 3, Err(&Error::Connection("reset".into()))), None);
+
+        // Non-idempotent POST and non-retryable Destination errors are not retried.
+        assert_eq!(backoff.delay(&post, 1, Err(&Error::Timeout("slow".into()))), None);
+        assert_eq!(backoff.delay(&get, 1, Err(&Error::Destination("blocked".into()))), None);
+        assert_eq!(backoff.delay(&get, 1, Err(&Error::InvalidUri("bad".into()))), None);
+
+        // 429 with numeric Retry-After is honoured and capped at max_delay.
+        let throttled = Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(RETRY_AFTER, "2")
+            .body(Bytes::new())
+            .unwrap();
+        assert_eq!(backoff.delay(&get, 1, Ok(&throttled)), Some(Duration::from_secs(2)));
+
+        let huge = Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(RETRY_AFTER, "999")
+            .body(Bytes::new())
+            .unwrap();
+        assert_eq!(backoff.delay(&get, 1, Ok(&huge)), Some(Duration::from_secs(5)));
+
+        // 400 and 500 are not retried.
+        let bad = Response::builder().status(StatusCode::BAD_REQUEST).body(Bytes::new()).unwrap();
+        let err = Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(Bytes::new()).unwrap();
+        assert_eq!(backoff.delay(&get, 1, Ok(&bad)), None);
+        assert_eq!(backoff.delay(&get, 1, Ok(&err)), None);
+    }
+
+    #[test]
+    fn clone_parts_preserves_extensions() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct Marker(&'static str);
+
+        let mut response =
+            Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).header(RETRY_AFTER, "1").body(()).unwrap();
+        response.extensions_mut().insert(Marker("from-adapter"));
+        let (parts, ()) = response.into_parts();
+
+        let cloned = clone_parts(&parts);
+        assert_eq!(cloned.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(cloned.headers.get(RETRY_AFTER).unwrap(), "1");
+        assert_eq!(cloned.extensions.get::<Marker>(), Some(&Marker("from-adapter")));
     }
 }
